@@ -4,13 +4,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QFileDialog, QMessageBox, QSplitter,
     QLineEdit, QTreeWidget, QTreeWidgetItem, QTabWidget, QPlainTextEdit,
-    QPushButton
+    QPushButton, QGraphicsView, QGraphicsScene, QGraphicsRectItem,
+    QGraphicsTextItem, QPainter, QBrush, QPen, QColor, QSlider
 )
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
@@ -38,6 +39,63 @@ def find_ffmpeg():
     return shutil.which("ffmpeg")
 
 
+
+
+PIXELS_PER_SECOND = 14.0
+TRACK_HEIGHT = 58
+RULER_HEIGHT = 30
+LEFT_MARGIN = 120
+
+
+class TimelineClip(QGraphicsRectItem):
+    def __init__(self, path, kind, track_index, start, duration, owner):
+        self.path = path
+        self.kind = kind
+        self.track_index = track_index
+        self.start = float(start)
+        self.duration = float(duration)
+        self.owner = owner
+        super().__init__(0, 0, self.duration * PIXELS_PER_SECOND, TRACK_HEIGHT - 12)
+        self.setBrush(QBrush(QColor("#285b85" if kind == "Видео" else "#276b58")))
+        self.setPen(QPen(QColor("#83bfff"), 1))
+        self.setFlags(QGraphicsRectItem.GraphicsItemFlag.ItemIsSelectable |
+                      QGraphicsRectItem.GraphicsItemFlag.ItemIsMovable)
+        self.setPos(LEFT_MARGIN + self.start * PIXELS_PER_SECOND,
+                    RULER_HEIGHT + track_index * TRACK_HEIGHT + 6)
+        self.setZValue(4)
+        label = QGraphicsTextItem(Path(path).name, self)
+        label.setDefaultTextColor(QColor("#ffffff"))
+        label.setPos(5, 4)
+        label.setTextWidth(max(35, self.duration * PIXELS_PER_SECOND - 10))
+
+    def mouseReleaseEvent(self, event):
+        super().mouseReleaseEvent(event)
+        self.start = max(0.0, round((self.pos().x() - LEFT_MARGIN) / PIXELS_PER_SECOND, 2))
+        self.track_index = max(0, round((self.pos().y() - RULER_HEIGHT) / TRACK_HEIGHT))
+        self.track_index = min(self.track_index, len(self.owner.tracks) - 1)
+        self.setPos(LEFT_MARGIN + self.start * PIXELS_PER_SECOND,
+                    RULER_HEIGHT + self.track_index * TRACK_HEIGHT + 6)
+        self.owner.sync_clip_item(self)
+
+
+class TimelineView(QGraphicsView):
+    rulerClicked = Signal(float)
+
+    def __init__(self, scene, parent=None):
+        super().__init__(scene, parent)
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setBackgroundBrush(QColor("#0d1219"))
+        self.setMinimumHeight(230)
+        self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            point = self.mapToScene(event.position().toPoint())
+            if point.y() <= RULER_HEIGHT:
+                self.rulerClicked.emit(max(0.0, (point.x() - LEFT_MARGIN) / PIXELS_PER_SECOND))
+        super().mousePressEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -45,6 +103,9 @@ class MainWindow(QMainWindow):
         self.resize(1440, 900)
         self.setMinimumSize(1050, 680)
         self.media_files = []
+        self.tracks = [{"kind": "Видео", "name": "Видео 1"}, {"kind": "Аудио", "name": "Аудио 1"}]
+        self.clips = []
+        self.playhead_seconds = 0.0
         self._build_ui()
         self._apply_style()
         self._build_menu()
@@ -160,19 +221,29 @@ class MainWindow(QMainWindow):
         tl_head.addWidget(self.add_video_track_btn)
         tl_head.addWidget(self.add_audio_track_btn)
         tl_layout.addLayout(tl_head)
-        self.timeline = QTreeWidget()
-        self.timeline.setHeaderLabels(["Дорожка / клип", "Тип", "Файл"])
-        self.timeline.setRootIsDecorated(False)
-        self.timeline.setAlternatingRowColors(True)
-        self.timeline.setMinimumHeight(170)
-        tl_layout.addWidget(self.timeline)
+        self.split_btn = QPushButton("✂ Разрезать (S)")
+        self.split_btn.clicked.connect(self.split_selected_clip)
+        self.delete_clip_btn = QPushButton("Удалить клип")
+        self.delete_clip_btn.clicked.connect(self.remove_timeline_item)
+        tl_head.addWidget(self.split_btn)
+        tl_head.addWidget(self.delete_clip_btn)
+        self.timeline_scene = QGraphicsScene(self)
+        self.timeline_view = TimelineView(self.timeline_scene)
+        self.timeline_view.rulerClicked.connect(self.set_playhead)
+        tl_layout.addWidget(self.timeline_view, 1)
         tl_controls = QHBoxLayout()
         self.add_to_timeline_btn = QPushButton("Добавить выбранный файл на таймлайн")
         self.add_to_timeline_btn.clicked.connect(self.add_selected_to_timeline)
-        self.remove_clip_btn = QPushButton("Удалить выбранный элемент")
-        self.remove_clip_btn.clicked.connect(self.remove_timeline_item)
         tl_controls.addWidget(self.add_to_timeline_btn)
-        tl_controls.addWidget(self.remove_clip_btn)
+        tl_controls.addWidget(QLabel("Масштаб:"))
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_slider.setRange(6, 30)
+        self.zoom_slider.setValue(int(PIXELS_PER_SECOND))
+        self.zoom_slider.setMaximumWidth(170)
+        self.zoom_slider.valueChanged.connect(self.change_timeline_zoom)
+        tl_controls.addWidget(self.zoom_slider)
+        self.time_label = QLabel("Курсор: 00:00.00")
+        tl_controls.addWidget(self.time_label)
         tl_controls.addStretch()
         tl_layout.addLayout(tl_controls)
         lower.addTab(timeline_tab, "Монтаж")
@@ -287,10 +358,9 @@ class MainWindow(QMainWindow):
             self.status.setText("Ошибка воспроизведения — проверь кодек или формат файла.")
 
     def add_track(self, kind):
-        count = sum(1 for i in range(self.timeline.topLevelItemCount())
-                    if self.timeline.topLevelItem(i).text(1) == kind)
-        row = QTreeWidgetItem([f"{kind} {count + 1}", kind, ""])
-        self.timeline.addTopLevelItem(row)
+        count = sum(1 for track in self.tracks if track["kind"] == kind)
+        self.tracks.append({"kind": kind, "name": f"{kind} {count + 1}"})
+        self.rebuild_timeline()
         self.status.setText(f"Добавлена дорожка: {kind} {count + 1}")
 
     def add_selected_to_timeline(self):
@@ -298,19 +368,111 @@ class MainWindow(QMainWindow):
         if not path:
             QMessageBox.information(self, APP_NAME, "Сначала выбери файл в медиатеке.")
             return
-        ext = Path(path).suffix.lower()
-        kind = "Видео" if ext in VIDEO_EXTS else "Аудио"
-        self.timeline.addTopLevelItem(QTreeWidgetItem([Path(path).name, kind, path]))
-        self.status.setText("Файл добавлен в список таймлайна.")
+        kind = "Видео" if Path(path).suffix.lower() in VIDEO_EXTS else "Аудио"
+        track = next((i for i, item in enumerate(self.tracks) if item["kind"] == kind), None)
+        if track is None:
+            self.add_track(kind)
+            track = next(i for i, item in enumerate(self.tracks) if item["kind"] == kind)
+        self.clips.append({"path": path, "kind": kind, "track": track,
+                           "start": self.playhead_seconds, "duration": 10.0})
+        self.rebuild_timeline()
+        self.status.setText("Клип добавлен. В этой версии блоку назначена тестовая длительность 10 секунд.")
+
+    def rebuild_timeline(self):
+        self.timeline_scene.clear()
+        total_seconds = max(60, int(max((c["start"] + c["duration"] + 8 for c in self.clips), default=60)))
+        height = RULER_HEIGHT + len(self.tracks) * TRACK_HEIGHT + 20
+        width = LEFT_MARGIN + total_seconds * PIXELS_PER_SECOND
+        self.timeline_scene.setSceneRect(0, 0, width, height)
+
+        for sec in range(0, total_seconds + 1, 5):
+            x = LEFT_MARGIN + sec * PIXELS_PER_SECOND
+            self.timeline_scene.addLine(x, RULER_HEIGHT, x, height, QPen(QColor("#263545"), 1))
+            label = self.timeline_scene.addText(f"{sec//60:02d}:{sec%60:02d}")
+            label.setDefaultTextColor(QColor("#a8b6c7"))
+            label.setPos(x + 2, 2)
+
+        for i, track in enumerate(self.tracks):
+            y = RULER_HEIGHT + i * TRACK_HEIGHT
+            self.timeline_scene.addRect(0, y, width, TRACK_HEIGHT,
+                QPen(QColor("#273444"), 1),
+                QBrush(QColor("#141c26" if i % 2 == 0 else "#101720")))
+            label = self.timeline_scene.addText(track["name"])
+            label.setDefaultTextColor(QColor("#c5d3e3"))
+            label.setPos(7, y + 17)
+
+        for clip in self.clips:
+            item = TimelineClip(clip["path"], clip["kind"], clip["track"],
+                                clip["start"], clip["duration"], self)
+            self.timeline_scene.addItem(item)
+            clip["_item"] = item
+
+        x = LEFT_MARGIN + self.playhead_seconds * PIXELS_PER_SECOND
+        self.timeline_scene.addLine(x, 0, x, height, QPen(QColor("#ff6b6b"), 2))
+        self.time_label.setText(f"Курсор: {self.format_time(self.playhead_seconds)}")
+
+    @staticmethod
+    def format_time(seconds):
+        return f"{int(seconds//60):02d}:{seconds%60:05.2f}"
+
+    def set_playhead(self, seconds):
+        self.playhead_seconds = max(0.0, float(seconds))
+        self.rebuild_timeline()
+
+    def change_timeline_zoom(self, value):
+        global PIXELS_PER_SECOND
+        PIXELS_PER_SECOND = float(value)
+        self.rebuild_timeline()
+
+    def sync_clip_item(self, item):
+        for clip in self.clips:
+            if clip.get("_item") is item:
+                clip["start"] = item.start
+                clip["track"] = item.track_index
+                break
+        self.status.setText(f"Клип перемещён на {item.start:.2f} сек.")
+
+    def selected_clip_item(self):
+        for item in self.timeline_scene.selectedItems():
+            if isinstance(item, TimelineClip):
+                return item
+        return None
+
+    def split_selected_clip(self):
+        item = self.selected_clip_item()
+        if item is None:
+            QMessageBox.information(self, APP_NAME, "Выбери клип на таймлайне.")
+            return
+        cut = self.playhead_seconds
+        offset = cut - item.start
+        if offset < 0.25 or offset > item.duration - 0.25:
+            QMessageBox.information(self, APP_NAME, "Поставь красный курсор внутрь выбранного клипа.")
+            return
+        original = next((c for c in self.clips if c.get("_item") is item), None)
+        if original is None:
+            return
+        second_duration = original["duration"] - offset
+        original["duration"] = offset
+        self.clips.append({"path": original["path"], "kind": original["kind"],
+                           "track": original["track"], "start": cut,
+                           "duration": second_duration})
+        self.rebuild_timeline()
+        self.status.setText(f"Клип разделён в {self.format_time(cut)}.")
 
     def remove_timeline_item(self):
-        item = self.timeline.currentItem()
-        if item:
-            idx = self.timeline.indexOfTopLevelItem(item)
-            if idx >= 0:
-                self.timeline.takeTopLevelItem(idx)
-            elif item.parent():
-                item.parent().removeChild(item)
+        item = self.selected_clip_item()
+        if item is None:
+            QMessageBox.information(self, APP_NAME, "Выбери клип на таймлайне.")
+            return
+        self.clips = [clip for clip in self.clips if clip.get("_item") is not item]
+        self.rebuild_timeline()
+        self.status.setText("Клип удалён с таймлайна.")
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_S:
+            self.split_selected_clip()
+            return
+        super().keyPressEvent(event)
 
     def remove_media(self):
         row = self.media_list.currentRow()
@@ -373,8 +535,8 @@ class MainWindow(QMainWindow):
 
     def export_help(self):
         QMessageBox.information(self, "Экспорт",
-            "Экспорт смонтированного проекта будет реализован в следующих этапах. "
-            "Эта сборка — ранний прототип.")
+            "Рендеринг смонтированной последовательности пока не реализован. "
+            "Это прототип таймлайна: перемещение и разрезание блоков.")
 
     def about(self):
         QMessageBox.about(self, APP_NAME,
