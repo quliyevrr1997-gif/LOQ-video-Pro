@@ -9,7 +9,8 @@ from PySide6.QtGui import QAction, QFont
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QListWidget, QListWidgetItem, QFileDialog, QMessageBox, QSplitter,
-    QLineEdit, QTreeWidget, QTreeWidgetItem, QTabWidget, QPlainTextEdit
+    QLineEdit, QTreeWidget, QTreeWidgetItem, QTabWidget, QPlainTextEdit,
+    QPushButton
 )
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
